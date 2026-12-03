@@ -3,8 +3,16 @@ name: Terraform
 on:
   pull_request:
     branches: [main]
+    paths-ignore:
+      - "bootstrap/**"
+      - ".github/workflows/bootstrap.yml"
+      - "**.md"
   push:
     branches: [main]
+    paths-ignore:
+      - "bootstrap/**"
+      - ".github/workflows/bootstrap.yml"
+      - "**.md"
   workflow_dispatch:
     inputs:
       action:

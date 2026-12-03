@@ -1,0 +1,130 @@
+name: Bootstrap
+
+# Run once, manually: creates the storage that holds Terraform state.
+# Safe to re-run: if the storage already exists it just plans/applies against it.
+on:
+  workflow_dispatch:
+    inputs:
+      location:
+        description: "Azure region"
+        type: string
+        default: eastus
+
+permissions:
+  id-token: write # sign in to Azure with OIDC
+  contents: read
+
+env:
+  ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+  ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  ARM_USE_OIDC: "true"
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  STATE_RG: rg-tfstate
+  STATE_CONTAINER: tfstate
+  STATE_KEY: bootstrap.tfstate
+
+jobs:
+  bootstrap:
+    name: Create state storage
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: bootstrap
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+          terraform_wrapper: false
+
+      - name: Work out storage account name
+        # Same subscription always gives the same name, so re-runs find the existing account.
+        run: |
+          SUFFIX=$(echo -n "$ARM_SUBSCRIPTION_ID" | sha256sum | cut -c1-10)
+          echo "STATE_SA=sttfstate${SUFFIX}" >> "$GITHUB_ENV"
+          echo "TF_VAR_storage_account_name=sttfstate${SUFFIX}" >> "$GITHUB_ENV"
+          echo "TF_VAR_location=${{ inputs.location }}" >> "$GITHUB_ENV"
+          echo "TF_VAR_resource_group_name=$STATE_RG" >> "$GITHUB_ENV"
+          echo "TF_VAR_container_name=$STATE_CONTAINER" >> "$GITHUB_ENV"
+
+      - name: Does the state storage already exist?
+        id: check
+        run: |
+          if az storage account show -n "$STATE_SA" -g "$STATE_RG" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "State storage $STATE_SA already exists - will use remote state."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "State storage $STATE_SA not found - first run, starting with local state."
+          fi
+
+      - name: Terraform fmt
+        run: terraform fmt -check
+
+      # ---------- First run: local state, create storage, then move state into it ----------
+      - name: Init (local state)
+        if: steps.check.outputs.exists == 'false'
+        run: terraform init
+
+      - name: Apply (local state)
+        if: steps.check.outputs.exists == 'false'
+        run: terraform apply -auto-approve
+
+      - name: Add backend and move state into storage
+        if: steps.check.outputs.exists == 'false'
+        run: |
+          cat > backend.tf <<'TF'
+          terraform {
+            backend "azurerm" {}
+          }
+          TF
+          terraform init -migrate-state -force-copy \
+            -backend-config="resource_group_name=$STATE_RG" \
+            -backend-config="storage_account_name=$STATE_SA" \
+            -backend-config="container_name=$STATE_CONTAINER" \
+            -backend-config="key=$STATE_KEY"
+
+      # ---------- Later runs: state already lives in the storage account ----------
+      - name: Init (remote state)
+        if: steps.check.outputs.exists == 'true'
+        run: |
+          cat > backend.tf <<'TF'
+          terraform {
+            backend "azurerm" {}
+          }
+          TF
+          terraform init \
+            -backend-config="resource_group_name=$STATE_RG" \
+            -backend-config="storage_account_name=$STATE_SA" \
+            -backend-config="container_name=$STATE_CONTAINER" \
+            -backend-config="key=$STATE_KEY"
+
+      - name: Apply (remote state)
+        if: steps.check.outputs.exists == 'true'
+        run: terraform apply -auto-approve
+
+      - name: Show values for GitHub variables
+        run: |
+          {
+            echo "## Bootstrap done"
+            echo ""
+            echo "Add these at **Settings → Secrets and variables → Actions → Variables**:"
+            echo ""
+            echo "| Name | Value |"
+            echo "|---|---|"
+            echo "| TFSTATE_RESOURCE_GROUP | $(terraform output -raw resource_group_name) |"
+            echo "| TFSTATE_STORAGE_ACCOUNT | $(terraform output -raw storage_account_name) |"
+            echo "| TFSTATE_CONTAINER | $(terraform output -raw container_name) |"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
